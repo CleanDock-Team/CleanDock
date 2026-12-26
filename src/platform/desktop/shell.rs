@@ -157,6 +157,33 @@ pub fn minimize_window(window: &crate::types::AppWindow) {
         super::winwatch::refresh();
     }
 }
+/// Run `change` without Windows' own minimize/restore effect, because the dock
+/// shows its own. The effect is switched back on straight after.
+fn without_window_effect(hwnd: isize, change: impl FnOnce()) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+    let set = |off: bool| {
+        let off = BOOL::from(off);
+        // SAFETY: the attribute is a BOOL that lives for the whole call; a dead
+        // window only makes the call fail, which leaves the normal effect.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hw(hwnd),
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&off as *const BOOL).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            )
+        };
+    };
+    set(true);
+    change();
+    set(false);
+}
+pub fn minimize_window_plainly(window: &crate::types::AppWindow) {
+    without_window_effect(window.hwnd, || minimize_window(window));
+}
+pub fn activate_window_plainly(window: &crate::types::AppWindow) {
+    without_window_effect(window.hwnd, || activate_window(window));
+}
 pub fn close_window(window: &crate::types::AppWindow) {
     if window_matches(window) {
         close(window.hwnd);

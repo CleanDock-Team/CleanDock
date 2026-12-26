@@ -71,6 +71,8 @@ pub enum Event {
     WindowsKeyError(String),
     UpdateStatus(crate::update_state::Status),
     TaskbarConflicts(crate::platform::compatibility::Report),
+    /// Another application's window began to minimize (its native handle).
+    Minimizing(isize),
 }
 
 // ───────────────────────────── event classification ─────────────────────────────
@@ -99,14 +101,15 @@ pub enum EventKind {
     WindowsKeyError,
     UpdateStatus,
     TaskbarConflicts,
+    Minimizing,
 }
 
 // Kinds are bit positions in a u32 mask and indexes into the cache.
-const _: () = assert!(EventKind::TaskbarConflicts as usize + 1 == EventKind::COUNT);
+const _: () = assert!(EventKind::Minimizing as usize + 1 == EventKind::COUNT);
 const _: () = assert!(EventKind::COUNT <= 32);
 
 impl EventKind {
-    pub const COUNT: usize = 20;
+    pub const COUNT: usize = 21;
 
     const fn bit(self) -> u32 {
         1 << (self as u8)
@@ -140,6 +143,7 @@ impl EventKind {
 impl Event {
     pub fn kind(&self) -> EventKind {
         match self {
+            Event::Minimizing(_) => EventKind::Minimizing,
             Event::Windows(_) => EventKind::Windows,
             Event::Power(_) => EventKind::Power,
             Event::Audio(_) => EventKind::Audio,

@@ -153,6 +153,24 @@ pub fn ease_arrival(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
+/// One frame of a window gliding between its place on screen (`t` = 0) and its
+/// dock icon (`t` = 1): the rectangle as left, top, right, bottom, and opacity.
+pub fn glide(place: [f32; 4], icon: [f32; 4], t: f32) -> ([f32; 4], f32) {
+    let t = t.clamp(0.0, 1.0);
+    let eased = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    // The picture keeps its shape, so it ends inside the icon, not stretched.
+    let size = |r: [f32; 4]| ((r[2] - r[0]).max(1.0), (r[3] - r[1]).max(1.0));
+    let ((w, h), (iw, ih)) = (size(place), size(icon));
+    let fit = (iw / w).min(ih / h);
+    let scale = 1.0 + (fit - 1.0) * eased;
+    let mix = |a: f32, b: f32| a + (b - a) * eased;
+    let x = mix((place[0] + place[2]) * 0.5, (icon[0] + icon[2]) * 0.5);
+    let y = mix((place[1] + place[3]) * 0.5, (icon[1] + icon[3]) * 0.5);
+    let (hw, hh) = (w * scale * 0.5, h * scale * 0.5);
+    let opacity = 1.0 - ((t - 0.65) / 0.35).clamp(0.0, 1.0);
+    ([x - hw, y - hh, x + hw, y + hh], opacity)
+}
+
 // Bounded arithmetic parser for launcher search; no scripting or evaluation of
 // executable code. A conversion must use explicit supported unit names.
 pub fn quick_result(query: &str) -> Option<String> {
@@ -299,31 +317,40 @@ impl Parser<'_> {
     }
 }
 
-/// Colour of the dock's frosted glass: white in light mode, dark otherwise.
+/// Colour of the dock's frosted glass: the Control Center's neutral one, white
+/// in light mode and charcoal otherwise.
 pub fn glass_base(light: bool) -> [u8; 3] {
     if light {
-        [244, 248, 253]
+        [242, 242, 242]
     } else {
-        [15, 17, 23]
+        [28, 28, 28]
     }
 }
 
-/// Strength of the tint drawn by the native blur under the dock. Dark glass
-/// needs more so white text stays readable over a bright window.
-pub fn native_glass_tint(light: bool) -> u8 {
+/// How strongly the glass holds back what would drown its text: bright areas under
+/// dark glass, dark areas under light glass. The other end stays as it is, so the
+/// glass remains just as clear over ordinary windows. 0.5 is the most that keeps
+/// brighter things behind the glass brighter.
+pub const GLASS_KNEE: f32 = 0.5;
+
+/// Brightness (0 to 1) of a spot behind the glass after that. The renderer does
+/// the same with an effect; see `appearance::gaussian`.
+#[cfg(test)]
+pub fn glass_backdrop(value: f32, light: bool) -> f32 {
     if light {
-        30
+        1.0 - glass_backdrop(1.0 - value, false)
     } else {
-        52
+        value - GLASS_KNEE * value * value
     }
 }
 
 /// Alpha of the dock's own glass fill. `native` means a real blur is behind it;
 /// without one the fill stays strong, because nothing softens the background.
+/// The default opacity and transparency give a 35% fill, so windows show through.
 pub fn glass_alpha(opacity: u8, transparency: u8, native: bool) -> f32 {
     let clear = f32::from(transparency.min(100)) / 100.0;
     let factor = if native {
-        2.55 * (1.0 - clear).powf(1.8)
+        2.55 * (1.0 - clear).powf(1.155)
     } else {
         2.35 - 0.85 * clear
     };
@@ -334,17 +361,15 @@ pub fn glass_alpha(opacity: u8, transparency: u8, native: bool) -> f32 {
 mod glass_tests {
     use super::*;
 
-    /// Share of the background hidden by both tint layers together.
-    fn cover(light: bool, transparency: u8) -> f32 {
-        let fill = glass_alpha(88, transparency, true) / 255.0;
-        let tint = f32::from(native_glass_tint(light)) / 255.0;
-        1.0 - (1.0 - fill) * (1.0 - tint)
-    }
-
     #[test]
-    fn default_glass_lets_the_background_through() {
-        assert!((0.25..0.4).contains(&cover(false, 55)));
-        assert!((0.25..0.4).contains(&cover(true, 55)));
+    fn default_glass_is_neutral_and_see_through() {
+        let settings = crate::settings::Settings::default();
+        let fill = glass_alpha(settings.opacity, settings.glass_transparency, true) / 255.0;
+        assert!((fill - 0.35).abs() < 0.01, "{fill}");
+        for light in [false, true] {
+            let [r, g, b] = glass_base(light);
+            assert!(r == g && g == b, "the glass has no colour cast");
+        }
     }
 
     #[test]
@@ -461,6 +486,22 @@ mod tests {
         assert_eq!(ease_arrival(-1.0), 0.0);
         assert_eq!(ease_arrival(2.0), 1.0);
         assert!(ease_arrival(0.5) > 0.5);
+    }
+    #[test]
+    fn glide_runs_from_the_window_into_its_icon() {
+        let (place, icon) = ([100.0, 200.0, 1100.0, 700.0], [600.0, 20.0, 650.0, 70.0]);
+        assert_eq!(glide(place, icon, 0.0), (place, 1.0));
+        let (end, opacity) = glide(place, icon, 1.0);
+        assert!(opacity.abs() < 0.001);
+        assert!(end[0] >= 599.9 && end[1] >= 19.9 && end[2] <= 650.1 && end[3] <= 70.1);
+        let mut width = 1000.0;
+        for step in 1..=60 {
+            let (r, _) = glide(place, icon, step as f32 / 60.0);
+            let w = r[2] - r[0];
+            assert!(w <= width && width - w < 40.0, "no jumps");
+            assert!((w / (r[3] - r[1]) - 2.0).abs() < 0.01, "keeps its shape");
+            width = w;
+        }
     }
 
     #[test]

@@ -49,6 +49,7 @@ use windows::{
 // ============================================================
 
 static WAKE: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
+static MINIMIZING: OnceLock<Sender<Event>> = OnceLock::new();
 static RESET_DESKTOPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const DEBOUNCE_MS: u64 = 45;
@@ -80,6 +81,7 @@ pub fn spawn(bus: Sender<Event>) {
         return;
     }
 
+    let _ = MINIMIZING.set(bus.clone());
     super::compatibility::spawn(bus.clone());
 
     // --------------------------------------------------------
@@ -256,6 +258,11 @@ unsafe extern "system" fn win_event_callback(
     }
     if event == EVENT_OBJECT_NAMECHANGE && !IsWindowVisible(hwnd).as_bool() {
         return;
+    }
+    if event == EVENT_SYSTEM_MINIMIZESTART {
+        if let Some(bus) = MINIMIZING.get() {
+            let _ = bus.send(Event::Minimizing(hwnd.0 as isize));
+        }
     }
     // Signal the worker instead of enumerating inside the callback.
     if let Some(sender) = WAKE.get() {

@@ -108,6 +108,37 @@ pub fn prepare_topbar_popup(hwnd: HWND, desired: RECT, ready: bool) -> bool {
     }
 }
 
+/// Let the alpha painted by an extra viewport reach the desktop.
+///
+/// eframe drops the transparency of every window after the first when the OpenGL
+/// driver reports no "transparent" pixel format, even though DWM can still blend
+/// them. Such a window is solid black behind its translucent fill, which also
+/// hides the glass below it. The empty region asks DWM for alpha without a blur.
+pub fn enable_transparency(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{
+        DwmEnableBlurBehindWindow, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND,
+    };
+    // SAFETY: `hwnd` is a live window of this process, and the region is owned
+    // here and freed after the call, which copies it.
+    unsafe {
+        let region = CreateRectRgn(0, 0, -1, -1);
+        let result = DwmEnableBlurBehindWindow(
+            hwnd,
+            &DWM_BLURBEHIND {
+                dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+                fEnable: BOOL::from(true),
+                hRgnBlur: region,
+                fTransitionOnMaximized: BOOL::from(false),
+            },
+        );
+        let _ = DeleteObject(HGDIOBJ(region.0));
+        if let Err(e) = &result {
+            tracing::warn!("Could not make a window transparent: {e}");
+        }
+        result.is_ok()
+    }
+}
+
 /// Hide a known DesktopUI popup immediately while eframe retires its viewport.
 pub fn hide_topbar_popup(hwnd: HWND) {
     // The caller resolved the current-process HWND by its exact popup title.
@@ -385,6 +416,12 @@ pub fn foreground_bounds(own: HWND) -> Option<(RECT, bool)> {
     window_bounds(unsafe { GetForegroundWindow() }, own)
 }
 
+/// The foreground window as an opaque handle.
+pub fn foreground_handle() -> isize {
+    // SAFETY: takes no arguments and only reads window-manager state.
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
 pub fn window_bounds(h: HWND, own: HWND) -> Option<(RECT, bool)> {
     use windows::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -438,7 +475,149 @@ pub fn window_bounds(h: HWND, own: HWND) -> Option<(RECT, bool)> {
         (r.right > r.left && r.bottom > r.top).then(|| (r, IsZoomed(h).as_bool()))
     }
 }
+mod gaussian {
+    use windows::core::{implement, Interface, Result, GUID, HSTRING, PCWSTR};
+    use windows::Foundation::{IPropertyValue, PropertyValue};
+    use windows::Graphics::Effects::{
+        IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectSource_Impl, IGraphicsEffect_Impl,
+    };
+    use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG};
+    use windows::Win32::System::WinRT::Graphics::Direct2D::{
+        IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
+        GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    };
+    use windows::UI::Composition::{
+        CompositionEffectBrush, CompositionEffectSourceParameter, Compositor,
+    };
+    // From d2d1effects.h; the crate feature that has them is not enabled.
+    const GAUSSIAN_BLUR: GUID = GUID::from_u128(0x1feb6d69_2fe6_4ac9_8c58_1d7f93e7a6a5);
+    const COLOR_MATRIX: GUID = GUID::from_u128(0x921f03d6_641c_47df_852d_b4bb6153ae11);
+    const BLEND: GUID = GUID::from_u128(0x81c5b77b_13f8_4cdd_ad20_c890547ac65d);
+    const BLEND_MULTIPLY: u32 = 0;
+    const BLEND_SCREEN: u32 = 1;
+    const ALPHA_PREMULTIPLIED: u32 = 1;
 
+    #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+    struct Effect {
+        id: GUID,
+        properties: Vec<IPropertyValue>,
+        sources: Vec<IGraphicsEffectSource>,
+    }
+    impl IGraphicsEffectSource_Impl for Effect_Impl {}
+    impl IGraphicsEffect_Impl for Effect_Impl {
+        fn Name(&self) -> Result<HSTRING> {
+            Ok(HSTRING::new())
+        }
+        fn SetName(&self, _name: &HSTRING) -> Result<()> {
+            Ok(())
+        }
+    }
+    impl IGraphicsEffectD2D1Interop_Impl for Effect_Impl {
+        fn GetEffectId(&self) -> Result<GUID> {
+            Ok(self.id)
+        }
+        fn GetNamedPropertyMapping(
+            &self,
+            _name: &PCWSTR,
+            _index: *mut u32,
+            _mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+        ) -> Result<()> {
+            Err(E_INVALIDARG.into())
+        }
+        fn GetPropertyCount(&self) -> Result<u32> {
+            Ok(self.properties.len() as u32)
+        }
+        fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
+            self.properties
+                .get(index as usize)
+                .cloned()
+                .ok_or_else(|| E_BOUNDS.into())
+        }
+        fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
+            self.sources
+                .get(index as usize)
+                .cloned()
+                .ok_or_else(|| E_BOUNDS.into())
+        }
+        fn GetSourceCount(&self) -> Result<u32> {
+            Ok(self.sources.len() as u32)
+        }
+    }
+    fn effect(
+        id: GUID,
+        properties: Vec<IPropertyValue>,
+        sources: Vec<IGraphicsEffectSource>,
+    ) -> Result<IGraphicsEffectSource> {
+        let effect: IGraphicsEffect = Effect {
+            id,
+            properties,
+            sources,
+        }
+        .into();
+        effect.cast()
+    }
+
+    fn number(value: u32) -> Result<IPropertyValue> {
+        PropertyValue::CreateUInt32(value)?.cast()
+    }
+
+    /// The blurred windows, held back at the end that would drown the text.
+    pub(super) fn backdrop(
+        compositor: &Compositor,
+        sigma: f32,
+        light: bool,
+    ) -> Result<CompositionEffectBrush> {
+        let name = windows::core::h!("backdrop");
+        // Composition only accepts trees, so every use needs a blur of its own.
+        let blur = || {
+            effect(
+                GAUSSIAN_BLUR,
+                vec![
+                    PropertyValue::CreateSingle(sigma)?.cast()?,
+                    number(1)?,
+                    number(0)?,
+                ],
+                vec![CompositionEffectSourceParameter::Create(name)?.cast()?],
+            )
+        };
+        // Dark glass multiplies the blur by `1 - k * blur`; light glass does the
+        // mirror image with a screen blend. Both keep the result opaque.
+        let k = crate::dock_features::GLASS_KNEE;
+        let (offset, mode) = if light {
+            (k, BLEND_SCREEN)
+        } else {
+            (1.0, BLEND_MULTIPLY)
+        };
+        #[rustfmt::skip]
+        let matrix = [
+            -k, 0.0, 0.0, 0.0,
+            0.0, -k, 0.0, 0.0,
+            0.0, 0.0, -k, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            offset, offset, offset, 0.0,
+        ];
+        let limit = effect(
+            COLOR_MATRIX,
+            vec![
+                PropertyValue::CreateSingleArray(&matrix)?.cast()?,
+                number(ALPHA_PREMULTIPLIED)?,
+                PropertyValue::CreateBoolean(true)?.cast()?,
+            ],
+            vec![blur()?],
+        )?;
+        let limited = effect(BLEND, vec![number(mode)?], vec![blur()?, limit])?;
+        let brush = |graph: &IGraphicsEffectSource| -> Result<CompositionEffectBrush> {
+            let effect: IGraphicsEffect = graph.cast()?;
+            let brush = compositor.CreateEffectFactory(&effect)?.CreateBrush()?;
+            brush.SetSourceParameter(name, &compositor.CreateHostBackdropBrush()?)?;
+            Ok(brush)
+        };
+        brush(&limited).or_else(|e| {
+            tracing::warn!("Glass without its brightness limit: {e}");
+            brush(&blur()?)
+        })
+    }
+}
 /// Blurred backdrop drawn with Windows.UI.Composition. Unlike the DWM system
 /// backdrop, which only follows a window region's bounding box, this one is
 /// clipped to the real rounded shape with smooth edges.
@@ -448,10 +627,17 @@ struct CompositionGlass {
     root: windows::UI::Composition::ContainerVisual,
     shape: windows::UI::Composition::CompositionRoundedRectangleGeometry,
     tint: windows::UI::Composition::CompositionColorBrush,
+    compositor: windows::UI::Composition::Compositor,
+    blur: windows::UI::Composition::SpriteVisual,
+    blur_sigma: Option<f32>,
 }
 
 impl CompositionGlass {
-    fn attach(h: HWND) -> windows::core::Result<Self> {
+    fn attach(
+        h: HWND,
+        wallpaper_share: f32,
+        blur_sigma: Option<f32>,
+    ) -> windows::core::Result<Self> {
         use windows::{
             core::Interface,
             Foundation::Numerics::Vector2,
@@ -501,18 +687,25 @@ impl CompositionGlass {
         let fill = Vector2 { X: 1.0, Y: 1.0 };
         let blur = compositor.CreateSpriteVisual()?;
         blur.SetRelativeSizeAdjustment(fill)?;
-        blur.SetBrush(&compositor.CreateHostBackdropBrush()?)?;
+        if let Some(sigma) = blur_sigma {
+            // `set_tint` replaces it when the theme is known to be light.
+            blur.SetBrush(&gaussian::backdrop(&compositor, sigma, false)?)?;
+        } else {
+            blur.SetBrush(&compositor.CreateHostBackdropBrush()?)?;
+        }
         let shade = compositor.CreateSpriteVisual()?;
         shade.SetRelativeSizeAdjustment(fill)?;
         shade.SetBrush(&tint)?;
         root.Children()?.InsertAtTop(&blur)?;
         // Not every setup offers the wallpaper; the glass works without it.
-        if let Ok(brush) = compositor.TryCreateBlurredWallpaperBackdropBrush() {
-            let wallpaper = compositor.CreateSpriteVisual()?;
-            wallpaper.SetRelativeSizeAdjustment(fill)?;
-            wallpaper.SetBrush(&brush)?;
-            wallpaper.SetOpacity(WALLPAPER_SHARE)?;
-            root.Children()?.InsertAtTop(&wallpaper)?;
+        if wallpaper_share > 0.0 {
+            if let Ok(brush) = compositor.TryCreateBlurredWallpaperBackdropBrush() {
+                let wallpaper = compositor.CreateSpriteVisual()?;
+                wallpaper.SetRelativeSizeAdjustment(fill)?;
+                wallpaper.SetBrush(&brush)?;
+                wallpaper.SetOpacity(wallpaper_share)?;
+                root.Children()?.InsertAtTop(&wallpaper)?;
+            }
         }
         root.Children()?.InsertAtTop(&shade)?;
         target.SetRoot(&root)?;
@@ -521,10 +714,17 @@ impl CompositionGlass {
             root,
             shape,
             tint,
+            compositor,
+            blur,
+            blur_sigma,
         })
     }
 
     fn set_tint(&self, light: bool, strength: u8) -> windows::core::Result<()> {
+        if let Some(sigma) = self.blur_sigma {
+            self.blur
+                .SetBrush(&gaussian::backdrop(&self.compositor, sigma, light)?)?;
+        }
         let (r, g, b) = if light { (243, 246, 250) } else { (16, 18, 24) };
         self.tint.SetColor(windows::UI::Color {
             A: strength,
@@ -574,8 +774,12 @@ impl CompositionGlass {
 /// is just dark, so without this the glass looked like a solid bar over one.
 const WALLPAPER_SHARE: f32 = 0.5;
 
+/// The dock and Control Center show only the windows behind them. Any wallpaper
+/// mixed in tints neutral glass with its colour, whatever is behind.
+pub const PANEL_WALLPAPER_SHARE: f32 = 0.0;
+
 /// Tint over the blur behind panels, strong enough for small text.
-const PANEL_TINT: u8 = 120;
+pub const PANEL_TINT: u8 = 120;
 
 /// x, y, width and height in physical pixels.
 type Bounds = (i32, i32, i32, i32);
@@ -586,6 +790,9 @@ type Bounds = (i32, i32, i32, i32);
 // eframe renderer or the shell. Older builds and failed HRESULTs use tint.
 #[derive(Default)]
 pub struct AcrylicBackdrop {
+    /// Share of blurred wallpaper in the glass; unset means `WALLPAPER_SHARE`.
+    wallpaper_share: Option<f32>,
+    blur_sigma: Option<f32>,
     glass: Option<CompositionGlass>,
     hwnd: Option<HWND>,
     active: bool,
@@ -613,6 +820,29 @@ unsafe extern "system" fn acrylic_wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM)
 }
 
 impl AcrylicBackdrop {
+    /// Glass whose blur of the windows behind it holds `share` of wallpaper.
+    pub fn with_wallpaper(share: f32) -> Self {
+        let mut backdrop = Self::default();
+        backdrop.wallpaper_share = Some(share.clamp(0.0, 1.0));
+        backdrop
+    }
+    pub fn set_blur_sigma(&mut self, sigma: Option<f32>) {
+        let sigma = sigma.map(|s| s.clamp(0.0, 250.0));
+        if self.blur_sigma != sigma {
+            self.hide();
+            self.glass = None;
+            if let Some(h) = self.hwnd.take() {
+                unsafe {
+                    let _ = DestroyWindow(h);
+                }
+            }
+            self.configured_opacity = None;
+            self.configured_light = None;
+            self.configured_region = None;
+            self.retry_after = None;
+            self.blur_sigma = sigma;
+        }
+    }
     pub fn active(&self) -> bool {
         self.active
     }
@@ -776,7 +1006,11 @@ impl AcrylicBackdrop {
         }
         if self.hwnd.is_none() {
             if let Some(h) = Self::create(true) {
-                match CompositionGlass::attach(h) {
+                match CompositionGlass::attach(
+                    h,
+                    self.wallpaper_share.unwrap_or(WALLPAPER_SHARE),
+                    self.blur_sigma,
+                ) {
                     Ok(glass) => {
                         self.glass = Some(glass);
                         self.hwnd = Some(h);
@@ -918,6 +1152,138 @@ impl Drop for AcrylicBackdrop {
     }
 }
 
+/// Glass behind one of the normal windows, such as Settings. The window keeps
+/// its place among other applications and its glass follows right below it.
+pub struct WindowGlass {
+    backdrop: AcrylicBackdrop,
+    prepared: Option<HWND>,
+    rounded: Option<HWND>,
+}
+
+impl Default for WindowGlass {
+    fn default() -> Self {
+        Self {
+            backdrop: AcrylicBackdrop::with_wallpaper(PANEL_WALLPAPER_SHARE),
+            prepared: None,
+            rounded: None,
+        }
+    }
+}
+
+impl WindowGlass {
+    pub fn active(&self) -> bool {
+        self.backdrop.active()
+    }
+
+    pub fn hide(&mut self) {
+        self.backdrop.hide();
+        self.prepared = None;
+        self.rounded = None;
+    }
+
+    /// Returns whether the glass appeared or disappeared, so the owner repaints.
+    pub fn follow(&mut self, title: &str, allowed: bool, light: bool) -> bool {
+        let was_active = self.active();
+        let window = owned_viewport(title);
+        if window != self.rounded {
+            if let Some(hwnd) = window {
+                round_corners(hwnd);
+            }
+            self.rounded = window;
+        }
+        match window
+            .filter(|_| allowed)
+            .and_then(|h| Some((h, client_on_screen(h)?)))
+        {
+            Some((hwnd, r)) => {
+                if self.prepared != Some(hwnd) {
+                    enable_transparency(hwnd);
+                    self.prepared = Some(hwnd);
+                }
+                self.backdrop.set_tint(crate::controls::QUICK_TINT);
+                self.backdrop.set_opacity(crate::controls::QUICK_BLUR);
+                self.backdrop
+                    .set_blur_sigma(Some(crate::controls::QUICK_BLUR_SIGMA));
+                // SAFETY: `hwnd` is a live window of this process.
+                let (maximized, dpi) = unsafe {
+                    (
+                        IsZoomed(hwnd).as_bool(),
+                        windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd),
+                    )
+                };
+                // Windows rounds its windows by 8 DIPs unless they are maximized.
+                let diameter = if maximized { 0 } else { (dpi * 16 / 96) as i32 };
+                let visible = (r.left, r.top, r.right - r.left, r.bottom - r.top);
+                // SAFETY: as above; `frame` is written before it is read.
+                let mut frame = RECT::default();
+                let captioned = unsafe { GetWindowRect(hwnd, &mut frame) }.is_ok()
+                    && r.top - frame.top > diameter;
+                // Below a caption the top corners of the client area are square.
+                let above = if captioned { diameter } else { 0 };
+                let full = (visible.0, visible.1 - above, visible.2, visible.3 + above);
+                self.backdrop
+                    .show_clipped(hwnd, visible, full, diameter, light);
+            }
+            None => self.backdrop.hide(),
+        }
+        was_active != self.active()
+    }
+}
+
+/// Windows leaves a window without its own frame square unless it is asked.
+fn round_corners(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DWM_WINDOW_CORNER_PREFERENCE,
+    };
+    let round = DWMWCP_ROUND;
+    // SAFETY: `hwnd` is a live window of this process and the attribute is read
+    // from a local of the size that is passed.
+    if let Err(e) = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&round as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        )
+    } {
+        tracing::warn!("Could not round a window's corners: {e}");
+    }
+}
+
+/// Client area in screen pixels, if the window can be seen on this desktop.
+fn client_on_screen(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    // SAFETY: `hwnd` is a live window of this process and every out pointer
+    // refers to a local of the size that is passed.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let mut r = RECT::default();
+        if cloaked != 0 || GetClientRect(hwnd, &mut r).is_err() {
+            return None;
+        }
+        let mut origin = POINT::default();
+        if !ClientToScreen(hwnd, &mut origin).as_bool() {
+            return None;
+        }
+        Some(RECT {
+            left: origin.x,
+            top: origin.y,
+            right: origin.x + r.right,
+            bottom: origin.y + r.bottom,
+        })
+    }
+}
+
 /// Locate only a viewport belonging to this process. Titles are private to
 /// DesktopUI; never move a similarly titled window belonging to another app.
 pub fn owned_viewport(title: &str) -> Option<HWND> {
@@ -974,21 +1340,88 @@ pub fn place_if_changed(hwnd: HWND, desired: RECT) {
         });
     }
 }
-/// A brief translucent window silhouette that travels from the window's
-/// physical bounds to its dock icon. No capture, hooks, or desktop-wide
-/// rendering. The real minimize request remains the ordinary Windows action.
+/// Where a minimized window was on screen, or None for one that is not a normal
+/// window. `seen` is the last place it was observed; it is used when its size
+/// matches, because Windows does not report where a snapped window was.
+pub fn resting_bounds(window: isize, seen: Option<RECT>) -> Option<RECT> {
+    let h = HWND(window as *mut std::ffi::c_void);
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: both structures carry their size and outlive the calls; a dead
+    // window only makes them fail.
+    unsafe {
+        GetWindowPlacement(h, &mut placement).ok()?;
+        let monitor = MonitorFromRect(&placement.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+    }
+    if let Some(seen) = seen {
+        return Some(seen);
+    }
+    if placement.flags.contains(WPF_RESTORETOMAXIMIZED) {
+        return Some(info.rcWork);
+    }
+    // Normal positions are relative to the work area, not the screen.
+    let (dx, dy) = (
+        info.rcWork.left - info.rcMonitor.left,
+        info.rcWork.top - info.rcMonitor.top,
+    );
+    let r = placement.rcNormalPosition;
+    Some(RECT {
+        left: r.left + dx,
+        top: r.top + dy,
+        right: r.right + dx,
+        bottom: r.bottom + dy,
+    })
+}
+
+struct Flight {
+    window: isize,
+    thumbnail: isize,
+    place: RECT,
+    icon: RECT,
+    opening: bool,
+    started: std::time::Instant,
+    duration: f32,
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        // SAFETY: this flight registered the thumbnail and releases it once.
+        unsafe {
+            let _ = windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail(self.thumbnail);
+        }
+    }
+}
+
+/// Windows gliding into and out of their dock icons. Each one is the live
+/// picture DWM keeps of the window, drawn in a click-through overlay; nothing is
+/// captured and the window itself is never moved or resized.
 #[derive(Default)]
 pub struct WindowMotion {
     hwnd: Option<HWND>,
-    flight: Option<(RECT, RECT, std::time::Instant, f32)>,
+    area: RECT,
+    flights: Vec<Flight>,
 }
 
 impl WindowMotion {
+    /// Enough for "minimize all" without filling the screen with pictures.
+    const MOST: usize = 6;
+    /// Keep the finished picture until the restored window has painted.
+    const HOLD: f32 = 0.09;
+
     fn create() -> Option<HWND> {
         use windows::{core::w, Win32::System::LibraryLoader::GetModuleHandleW};
         static CLASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        // The class belongs to DesktopUI; the disabled layered popup neither
-        // accepts input nor takes focus. Windows owns the stock brush.
+        // SAFETY: the class belongs to DesktopUI; the disabled layered popup
+        // neither accepts input nor takes focus. Windows owns the stock brush.
         unsafe {
             let module = GetModuleHandleW(None).ok()?;
             let instance = HINSTANCE(module.0);
@@ -998,13 +1431,13 @@ impl WindowMotion {
                     hInstance: instance,
                     lpfnWndProc: Some(acrylic_wndproc),
                     lpszClassName: class,
-                    hbrBackground: HBRUSH(GetStockObject(GRAY_BRUSH).0),
+                    hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
                     ..Default::default()
                 }) != 0
             }) {
                 return None;
             }
-            CreateWindowExW(
+            let h = CreateWindowExW(
                 WS_EX_LAYERED
                     | WS_EX_TRANSPARENT
                     | WS_EX_NOACTIVATE
@@ -1012,7 +1445,7 @@ impl WindowMotion {
                     | WS_EX_TOPMOST,
                 class,
                 w!("DesktopUI Window Motion"),
-                WS_POPUP | WS_DISABLED | WS_BORDER,
+                WS_POPUP | WS_DISABLED,
                 0,
                 0,
                 1,
@@ -1022,87 +1455,183 @@ impl WindowMotion {
                 instance,
                 None,
             )
-            .ok()
+            .ok()?;
+            // Black pixels are see-through, so only the pictures show.
+            enable_transparency(h);
+            if SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA).is_err() {
+                let _ = DestroyWindow(h);
+                return None;
+            }
+            Some(h)
         }
     }
 
-    pub fn begin(&mut self, source: RECT, target: RECT, light: bool, seconds: f32) {
-        self.hide();
-        if source.right <= source.left
-            || source.bottom <= source.top
-            || target.right <= target.left
-            || target.bottom <= target.top
-        {
-            return;
+    /// Start a glide; false means nothing is shown and the caller should carry
+    /// on without it. `seen` is the window's last known place, if any.
+    pub fn begin(
+        &mut self,
+        window: isize,
+        seen: Option<RECT>,
+        icon: RECT,
+        opening: bool,
+        seconds: f32,
+    ) -> bool {
+        use windows::Win32::Graphics::Dwm::{DwmQueryThumbnailSourceSize, DwmRegisterThumbnail};
+        self.flights.retain(|f| f.window != window);
+        if self.flights.len() >= Self::MOST || icon.right <= icon.left || icon.bottom <= icon.top {
+            return false;
         }
         if self.hwnd.is_none() {
             self.hwnd = Self::create();
         }
         let Some(h) = self.hwnd else {
-            return;
+            return false;
         };
-        // Never show until the translucent, click-through attributes succeeded.
-        if unsafe {
-            SetLayeredWindowAttributes(h, COLORREF(0), if light { 100 } else { 135 }, LWA_ALPHA)
+        // SAFETY: the overlay is live; a dead source window makes this fail.
+        let Ok(thumbnail) =
+            (unsafe { DwmRegisterThumbnail(h, HWND(window as *mut std::ffi::c_void)) })
+        else {
+            return false;
+        };
+        let mut flight = Flight {
+            window,
+            thumbnail,
+            place: RECT::default(),
+            icon,
+            opening,
+            started: std::time::Instant::now(),
+            duration: seconds.clamp(0.16, 0.8),
+        };
+        // SAFETY: the thumbnail was registered just above.
+        let Ok(size) = (unsafe { DwmQueryThumbnailSourceSize(thumbnail) }) else {
+            return false;
+        };
+        if size.cx <= 0 || size.cy <= 0 {
+            return false;
         }
-        .is_err()
+        let same_size = |r: &RECT| {
+            (r.right - r.left - size.cx).abs() <= 2 && (r.bottom - r.top - size.cy).abs() <= 2
+        };
+        let Some(rest) = resting_bounds(window, seen.filter(same_size)) else {
+            return false;
+        };
+        // The picture leaves out the invisible resize border at the sides and
+        // bottom, so keep the top edge and centre it across.
+        let left = (rest.left + rest.right - size.cx) / 2;
+        flight.place = RECT {
+            left,
+            top: rest.top,
+            right: left + size.cx,
+            bottom: rest.top + size.cy,
+        };
+        let mut area = RECT::default();
+        for r in self
+            .flights
+            .iter()
+            .flat_map(|f| [f.place, f.icon])
+            .chain([flight.place, icon])
         {
-            return;
+            let so_far = area;
+            // SAFETY: plain rectangles owned by this function.
+            unsafe {
+                let _ = UnionRect(&mut area, &so_far, &r);
+            }
         }
-        self.flight = Some((
-            source,
-            target,
-            std::time::Instant::now(),
-            seconds.clamp(0.16, 0.65),
-        ));
-        let _ = self.tick();
+        self.area = area;
+        self.flights.push(flight);
+        // SAFETY: the overlay belongs to this object on the GUI thread.
+        let shown = unsafe {
+            SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                area.left,
+                area.top,
+                area.right - area.left,
+                area.bottom - area.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        }
+        .is_ok();
+        if !shown {
+            self.hide();
+            return false;
+        }
+        self.tick() && self.flying(window)
     }
 
+    pub fn flying(&self, window: isize) -> bool {
+        self.flights.iter().any(|f| f.window == window)
+    }
+
+    /// Whether a picture has reached the end of its way, or was never started.
+    pub fn arrived(&self, window: isize) -> bool {
+        !self
+            .flights
+            .iter()
+            .any(|f| f.window == window && f.started.elapsed().as_secs_f32() < f.duration)
+    }
+
+    /// Draw the next frame. Returns whether anything is still moving.
     pub fn tick(&mut self) -> bool {
-        let (Some(h), Some((a, b, started, duration))) = (self.hwnd, self.flight) else {
-            return false;
+        use windows::Win32::Graphics::Dwm::{
+            DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
+            DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
         };
-        let progress = started.elapsed().as_secs_f32() / duration;
-        if progress >= 1.0 {
-            self.hide();
+        if self.flights.is_empty() {
             return false;
         }
-        let t = crate::dock_features::ease_arrival(progress);
-        let lerp =
-            |from: i32, to: i32| (from as f32 + (to as f32 - from as f32) * t).round() as i32;
-        let (left, top, right, bottom) = (
-            lerp(a.left, b.left),
-            lerp(a.top, b.top),
-            lerp(a.right, b.right),
-            lerp(a.bottom, b.bottom),
-        );
-        let alpha = (125.0 * (1.0 - progress * 0.85)) as u8;
-        // The HWND is exclusively owned by this object on the GUI thread.
-        let ok = unsafe {
-            SetLayeredWindowAttributes(h, COLORREF(0), alpha, LWA_ALPHA).is_ok()
-                && SetWindowPos(
-                    h,
-                    HWND_TOPMOST,
+        let area = self.area;
+        self.flights.retain(|f| {
+            let at = f.started.elapsed().as_secs_f32();
+            let hold = if f.opening { Self::HOLD } else { 0.0 };
+            if at >= f.duration + hold {
+                return false;
+            }
+            let t = (at / f.duration).min(1.0);
+            let t = if f.opening { 1.0 - t } else { t };
+            let edges = |r: RECT| {
+                [
+                    (r.left - area.left) as f32,
+                    (r.top - area.top) as f32,
+                    (r.right - area.left) as f32,
+                    (r.bottom - area.top) as f32,
+                ]
+            };
+            let (r, opacity) = crate::dock_features::glide(edges(f.place), edges(f.icon), t);
+            let (left, top) = (r[0].round() as i32, r[1].round() as i32);
+            let properties = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
+                rcDestination: RECT {
                     left,
                     top,
-                    (right - left).max(1),
-                    (bottom - top).max(1),
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                )
-                .is_ok()
-        };
-        if !ok {
-            self.hide();
+                    right: (r[2].round() as i32).max(left + 1),
+                    bottom: (r[3].round() as i32).max(top + 1),
+                },
+                opacity: (opacity * 255.0).round() as u8,
+                fVisible: BOOL(1),
+                ..Default::default()
+            };
+            // SAFETY: the thumbnail stays registered for the life of `f`.
+            unsafe { DwmUpdateThumbnailProperties(f.thumbnail, &properties) }.is_ok()
+        });
+        if self.flights.is_empty() {
+            self.conceal();
         }
-        ok
+        !self.flights.is_empty()
     }
 
     pub fn hide(&mut self) {
-        if self.flight.take().is_some() {
-            if let Some(h) = self.hwnd {
-                unsafe {
-                    let _ = ShowWindow(h, SW_HIDE);
-                }
+        if !self.flights.is_empty() {
+            self.flights.clear();
+            self.conceal();
+        }
+    }
+
+    fn conceal(&self) {
+        if let Some(h) = self.hwnd {
+            // SAFETY: the overlay belongs to this object.
+            unsafe {
+                let _ = ShowWindow(h, SW_HIDE);
             }
         }
     }
@@ -1112,6 +1641,7 @@ impl Drop for WindowMotion {
     fn drop(&mut self) {
         self.hide();
         if let Some(h) = self.hwnd.take() {
+            // SAFETY: the overlay belongs to this object and is destroyed once.
             unsafe {
                 let _ = DestroyWindow(h);
             }
@@ -1130,3 +1660,7 @@ pub fn system_glass_color() -> Option<[u8; 3]> {
     }
     Some([(color >> 16) as u8, (color >> 8) as u8, color as u8])
 }
+
+#[cfg(test)]
+#[path = "glass_tests.rs"]
+pub(crate) mod glass_tests;

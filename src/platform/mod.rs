@@ -67,6 +67,8 @@ pub mod shell;
 pub(crate) mod shell_worker;
 #[path = "desktop/taskbar.rs"]
 pub mod taskbar;
+#[path = "desktop/taskbar_pins.rs"]
+pub(crate) mod taskbar_pins;
 #[path = "desktop/taskbar_visibility.rs"]
 pub mod taskbar_visibility;
 #[path = "desktop/theme.rs"]

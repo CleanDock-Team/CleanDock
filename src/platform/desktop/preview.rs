@@ -480,31 +480,31 @@ const WHITE: Ink = Ink(255, 255, 255, 1.0);
 fn colors(light: bool) -> Colors {
     if light {
         Colors {
-            glass: Ink(250, 252, 255, 0.45),
-            solid: Ink(244, 247, 252, 0.97),
+            glass: Ink(242, 242, 242, 0.35),
+            solid: Ink(242, 242, 242, 0.97),
             rim: Ink(255, 255, 255, 0.8),
             card: Ink(255, 255, 255, 0.5),
             card_hover: Ink(255, 255, 255, 0.88),
-            card_edge: Ink(15, 23, 42, 0.08),
-            accent: Ink(37, 99, 235, 1.0),
-            text: Ink(17, 24, 39, 1.0),
-            subtle: Ink(17, 24, 39, 0.66),
-            control: Ink(15, 23, 42, 0.07),
-            control_hover: Ink(15, 23, 42, 0.14),
+            card_edge: Ink(0, 0, 0, 0.1),
+            accent: Ink(80, 80, 80, 1.0),
+            text: Ink(32, 32, 32, 1.0),
+            subtle: Ink(32, 32, 32, 0.88),
+            control: Ink(0, 0, 0, 0.08),
+            control_hover: Ink(0, 0, 0, 0.16),
             danger: Ink(220, 53, 60, 1.0),
-            picture: Ink(15, 23, 42, 0.08),
+            picture: Ink(0, 0, 0, 0.08),
         }
     } else {
         Colors {
-            glass: Ink(16, 18, 26, 0.42),
-            solid: Ink(26, 29, 37, 0.97),
-            rim: Ink(255, 255, 255, 0.18),
-            card: Ink(255, 255, 255, 0.07),
-            card_hover: Ink(255, 255, 255, 0.15),
+            glass: Ink(28, 28, 28, 0.35),
+            solid: Ink(28, 28, 28, 0.97),
+            rim: Ink(255, 255, 255, 0.25),
+            card: Ink(217, 217, 217, 0.18),
+            card_hover: Ink(217, 217, 217, 0.26),
             card_edge: Ink(255, 255, 255, 0.1),
-            accent: Ink(96, 165, 250, 1.0),
-            text: Ink(255, 255, 255, 0.96),
-            subtle: Ink(255, 255, 255, 0.68),
+            accent: Ink(217, 217, 217, 1.0),
+            text: Ink(255, 255, 255, 1.0),
+            subtle: Ink(255, 255, 255, 0.88),
             control: Ink(255, 255, 255, 0.1),
             control_hover: Ink(255, 255, 255, 0.2),
             danger: Ink(229, 72, 77, 1.0),
@@ -1064,7 +1064,7 @@ impl Preview {
     pub fn new() -> Self {
         Self {
             hwnd: HWND::default(),
-            glass: AcrylicBackdrop::default(),
+            glass: AcrylicBackdrop::with_wallpaper(super::appearance::PANEL_WALLPAPER_SHARE),
             style: Style {
                 light: false,
                 blur: false,
@@ -1180,9 +1180,11 @@ impl Preview {
             .map(|c| (c.layout.popup, c.layout.scale, c.light));
         let shown = match place {
             Some((popup, scale, light)) if self.style.blur => {
+                self.glass.set_tint(crate::controls::QUICK_TINT);
                 self.glass
-                    .set_tint(crate::dock_features::native_glass_tint(light));
-                self.glass.set_opacity(self.state.opacity.get());
+                    .set_blur_sigma(Some(crate::controls::QUICK_BLUR_SIGMA));
+                self.glass
+                    .set_opacity(self.state.opacity.get() * crate::controls::QUICK_BLUR);
                 self.glass.show(
                     self.hwnd,
                     popup.left,

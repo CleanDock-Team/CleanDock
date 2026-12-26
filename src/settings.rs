@@ -16,7 +16,10 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 11;
+
+/// The neutral dark of the glass, so a custom tint starts without a colour cast.
+pub const DEFAULT_TINT: [u8; 3] = [28, 28, 28];
 
 /// Version assumed for a file that has no `version` key at all, i.e. one
 /// written before versioning existed. Without this, serde would fill the gap
@@ -595,6 +598,8 @@ pub struct Settings {
     pub battery_saver_mode: bool,
     pub adaptive_glass: bool,
     pub custom_tint: bool,
+    /// Use the custom tint for the Control Center as well as the dock.
+    pub tint_control_center: bool,
     pub tint: [u8; 3],
     pub indicator_style: IndicatorStyle,
     pub notification_bounce: bool,
@@ -721,7 +726,7 @@ impl Default for Settings {
             focus_indicator: true,
             dock_margin: 6.0,
             glass_highlights: 75,
-            glass_depth: 65,
+            glass_depth: 0,
             system_accent_glass: false,
             dynamic_transparency: true,
             tooltip_size: 13.0,
@@ -830,7 +835,8 @@ impl Default for Settings {
             battery_saver_mode: true,
             adaptive_glass: true,
             custom_tint: false,
-            tint: [58, 78, 106],
+            tint_control_center: false,
+            tint: DEFAULT_TINT,
             indicator_style: IndicatorStyle::Automatic,
             notification_bounce: true,
             notification_history: true,
@@ -1252,6 +1258,11 @@ impl Settings {
         self.app_rules.truncate(128);
     }
 
+    /// The Control Center keeps its own colour unless its tint is asked for.
+    pub fn control_center_tint(&self) -> Option<[u8; 3]> {
+        (self.custom_tint && self.tint_control_center).then_some(self.tint)
+    }
+
     pub fn effective_glass(&self) -> bool {
         self.dock_style == DockStyle::Glass
             || (self.dock_style == DockStyle::Modern && self.liquid_glass)
@@ -1370,6 +1381,15 @@ impl Settings {
             self.liquid_glass = true;
             // Mirrored icon slivers belong to the older glossy look.
             self.classic_reflections = false;
+        }
+        // v10: the dock has the Control Center's flat glass. Remove the old
+        // default sheen, but keep a depth somebody chose.
+        if self.version < 10 && self.glass_depth == 65 {
+            self.glass_depth = 0;
+        }
+        // v11: the old default tint was blue. Replace it unless it is in use.
+        if self.version < 11 && !self.custom_tint && self.tint == [58, 78, 106] {
+            self.tint = DEFAULT_TINT;
         }
         if self.intelligent_hide {
             self.avoid_window_overlap = false;
@@ -2040,6 +2060,39 @@ path='C:\Example.exe'
         // Turning it off afterwards is remembered.
         assert!(!load("version = 9\nliquid_glass = false").effective_glass());
         assert!(Settings::default().effective_glass());
+    }
+
+    #[test]
+    fn default_glass_sheen_is_removed_once() {
+        let depth = |text: &str| {
+            let s: Settings = toml::from_str(text).unwrap();
+            s.validate().glass_depth
+        };
+        assert_eq!(depth("version = 9\nglass_depth = 65"), 0);
+        assert_eq!(depth("version = 9\nglass_depth = 40"), 40);
+        assert_eq!(depth("version = 10\nglass_depth = 65"), 65);
+        assert_eq!(Settings::default().glass_depth, 0);
+    }
+
+    #[test]
+    fn unused_blue_default_tint_becomes_neutral() {
+        let tint = |text: &str| {
+            let s: Settings = toml::from_str(text).unwrap();
+            s.validate().tint
+        };
+        assert_eq!(tint("version = 10\ntint = [58, 78, 106]"), DEFAULT_TINT);
+        let used = "version = 10\ncustom_tint = true\ntint = [58, 78, 106]";
+        assert_eq!(tint(used), [58, 78, 106]);
+        assert_eq!(tint("version = 10\ntint = [90, 20, 20]"), [90, 20, 20]);
+        let mut s = Settings::default();
+        assert!(!s.custom_tint && s.control_center_tint().is_none());
+        s.custom_tint = true;
+        assert!(
+            s.control_center_tint().is_none(),
+            "the dock alone by default"
+        );
+        s.tint_control_center = true;
+        assert_eq!(s.control_center_tint(), Some(DEFAULT_TINT));
     }
 
     #[test]

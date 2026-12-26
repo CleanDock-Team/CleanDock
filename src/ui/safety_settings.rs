@@ -421,7 +421,7 @@ pub(super) fn show(ui: &mut Ui, p: Palette, next: &mut Settings, out: &mut Vec<C
         ui.label("Application executable path");
         ui.add(
             TextEdit::singleline(&mut path)
-                .hint_text(r"C:\Apps\Example.exe")
+                .hint_text(RichText::new(r"C:\Apps\Example.exe").color(p.muted))
                 .char_limit(1024),
         );
         let app = PathBuf::from(path.trim());
@@ -1065,8 +1065,14 @@ const INDEX: &[Entry] = &[
     Entry {
         tab: SettingsTab::Appearance,
         route: "Dock & Icons",
-        label: "Colors and indicators",
-        anchor: "Colors and indicators",
+        label: "Indicators",
+        anchor: "Indicators",
+    },
+    Entry {
+        tab: SettingsTab::Appearance,
+        route: "Appearance",
+        label: "Custom color tint",
+        anchor: "Custom color tint",
     },
     Entry {
         tab: SettingsTab::Appearance,
@@ -1319,6 +1325,12 @@ const INDEX: &[Entry] = &[
         route: "Dock Items",
         label: "Copy dropped files to folder stacks",
         anchor: "Copy dropped files to folder stacks",
+    },
+    Entry {
+        tab: SettingsTab::Appearance,
+        route: "Dock Items",
+        label: "Import pinned apps from Windows taskbar",
+        anchor: "Import pinned apps from Windows taskbar",
     },
     Entry {
         tab: SettingsTab::Appearance,
@@ -1827,7 +1839,7 @@ pub(super) fn search(ui: &mut Ui, p: Palette, tab: &mut SettingsTab) {
         .data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
     ui.add(
         TextEdit::singleline(&mut query)
-            .hint_text("Find an individual setting…")
+            .hint_text(RichText::new("Find an individual setting…").color(p.muted))
             .desired_width(f32::INFINITY)
             .char_limit(100),
     );

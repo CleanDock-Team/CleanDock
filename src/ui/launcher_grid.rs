@@ -40,7 +40,7 @@ fn merge(saved: &[LauncherTile], apps: &HashMap<String, &LauncherEntry>) -> Vec<
 }
 
 // Shared look for the launcher: frosted surfaces, soft hairlines, one accent.
-const ACCENT: Color32 = Color32::from_rgb(122, 168, 255);
+const ACCENT: Color32 = Color32::from_rgb(217, 217, 217);
 
 fn frost(alpha: u8) -> Color32 {
     veil(f32::from(alpha))
@@ -102,12 +102,19 @@ pub fn launcher(
     let mut p = Palette::new(false);
     p.tile = Color32::from_rgba_unmultiplied(255, 255, 255, 35);
     p.border = frost(42);
+    p.text = Color32::WHITE;
+    p.muted = Color32::from_gray(232);
     let (available, progress) = ui
         .ctx()
         .data(|d| d.get_temp::<(Rect, f32)>(Id::new("primary-launcher-presentation")))
         .unwrap_or((rect, 1.0));
-    // The backdrop is always opaque: a see-through launcher looks like it vanished.
-    paint_wallpaper(ui, rect);
+    // Without the blur the backdrop is opaque: a launcher over sharp windows is
+    // unreadable and looks like it vanished.
+    if let Some(fill) = surface_glass(ui.ctx()) {
+        ui.painter().rect_filled(rect, 0.0, fill);
+    } else {
+        paint_wallpaper(ui, rect);
+    }
     // Keep launcher hit testing out of the dock's reserved strip. Wallpaper
     // is painted above on the root, but all launcher widgets use this child.
     let mut launcher_ui = sub_ui(ui, available);
@@ -195,7 +202,7 @@ pub fn launcher(
             .frame(false)
             .font(FontId::proportional(18.0))
             .id(Id::new("launcher-search"))
-            .hint_text("Search applications"),
+            .hint_text(RichText::new("Search applications").color(p.muted)),
     );
     let close = Rect::from_min_size(
         pos2(bounds.right() - 44.0, bounds.top() + 6.0),

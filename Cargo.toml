@@ -89,6 +89,9 @@ features = [
   "ApplicationModel",
   "UI_Notifications",
   "UI_Notifications_Management",
+  "implement",
+  "Graphics_Effects",
+  "Win32_System_WinRT_Graphics_Direct2D",
 ]
 
 [profile.release]
@@ -100,3 +103,8 @@ strip = true
 [build-dependencies]
 cc = "1"
 winresource = "0.1.34"
+
+[dev-dependencies]
+# The existing eframe backend's window-loop API lets the opt-in renderer test
+# run on a test thread; it adds no production dependency.
+winit = { version = "0.30", default-features = false }

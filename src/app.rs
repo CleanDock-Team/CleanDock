@@ -250,6 +250,7 @@ enum Action {
     ResizeDock(bool, bool),
     Control(Control),
     Start,
+    Launcher,
     SettingsApp,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -356,6 +357,8 @@ pub struct DockApp {
     activity_foreground: isize,
     integration_pause: Option<Settings>,
     pin_repair_rx: Option<mpsc::Receiver<Vec<(PinnedApp, PinnedApp)>>>,
+    pin_import_rx: Option<mpsc::Receiver<anyhow::Result<platform::taskbar_pins::Found>>>,
+    pin_import_status: Option<String>,
     environment: platform::process_metrics::Environment,
     environment_at: Instant,
     presentation: bool,
@@ -377,7 +380,16 @@ pub struct DockApp {
     /// A panel was opened but its window is not ready to show it yet.
     quick_waiting: bool,
     dock_acrylic: appearance::AcrylicBackdrop,
+    settings_glass: appearance::WindowGlass,
+    welcome_glass: appearance::WindowGlass,
+    whats_new_glass: appearance::WindowGlass,
     window_motion: appearance::WindowMotion,
+    /// Handles reported as minimizing since the last frame.
+    newly_minimized: Vec<isize>,
+    /// Shown for real once its picture has glided out of the dock.
+    restoring: Option<AppWindow>,
+    /// The last foreground window and where it was.
+    last_front: Option<(isize, windows::Win32::Foundation::RECT)>,
     resize_drag: Option<(i32, i32, f32, f32)>,
     fullscreen_active: bool,
     brightness_tx: mpsc::SyncSender<BrightnessCmd>,
@@ -449,6 +461,10 @@ pub struct DockApp {
     panel_input: PanelInput,
     popup_x: Option<f32>,
     popup_dock: Option<Rect>,
+    /// How far the user dragged the panels from their place beside the dock.
+    panel_offset: Vec2,
+    /// `panel_offset` minus the pointer position while a panel is dragged.
+    panel_drag: Option<Vec2>,
     dock_drag: Option<Vec2>,
     last_panel: Rect,
     tooltip_rect: Option<Rect>,
@@ -680,10 +696,20 @@ impl DockApp {
             native_switch_tx,
             native_switch_rx,
             native_switches: Default::default(),
-            quick_acrylic: Default::default(),
+            quick_acrylic: appearance::AcrylicBackdrop::with_wallpaper(
+                appearance::PANEL_WALLPAPER_SHARE,
+            ),
             quick_waiting: false,
-            dock_acrylic: Default::default(),
+            dock_acrylic: appearance::AcrylicBackdrop::with_wallpaper(
+                appearance::PANEL_WALLPAPER_SHARE,
+            ),
+            settings_glass: Default::default(),
+            welcome_glass: Default::default(),
+            whats_new_glass: Default::default(),
             window_motion: Default::default(),
+            newly_minimized: Vec::new(),
+            restoring: None,
+            last_front: None,
             resize_drag: None,
             fullscreen_active: false,
             brightness_tx,
@@ -757,6 +783,8 @@ impl DockApp {
             panel_input: PanelInput::default(),
             popup_x: None,
             popup_dock: None,
+            panel_offset: Vec2::ZERO,
+            panel_drag: None,
             dock_drag: None,
             last_panel: Rect::NOTHING,
             tooltip_rect: None,
@@ -791,6 +819,8 @@ impl DockApp {
             activity_foreground: 0,
             integration_pause: None,
             pin_repair_rx: None,
+            pin_import_rx: None,
+            pin_import_status: None,
             environment: platform::process_metrics::environment(),
             environment_at: Instant::now(),
             presentation: false,
@@ -1337,6 +1367,78 @@ impl DockApp {
         }
     }
 
+    fn import_taskbar_pins(&mut self, ctx: &Context) {
+        if self.safe_mode || self.pin_import_rx.is_some() {
+            return;
+        }
+        if self.settings.lock_dock_layout {
+            self.report_pin_import(
+                "Dock layout is locked. Unlock it in General → Startup & Maintenance.".into(),
+            );
+            return;
+        }
+        if self.desktop_preview.is_some() {
+            self.report_pin_import("Keep or revert the layout preview first.".into());
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (apps, ctx) = (self.launcher_apps.clone(), ctx.clone());
+        self.pin_import_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(platform::taskbar_pins::read(apps));
+            ctx.request_repaint();
+        });
+        self.report_pin_import("Looking for your pinned taskbar apps…".into());
+    }
+
+    fn finish_pin_import(&mut self) {
+        let Some(rx) = &self.pin_import_rx else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("the request stopped")),
+            Ok(result) => result,
+        };
+        self.pin_import_rx = None;
+        let mut found = match result {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!("Taskbar pin import failed: {error:#}");
+                self.report_pin_import("Your pinned taskbar apps could not be read.".into());
+                return;
+            }
+        };
+        // Either can change while the pins are being read.
+        if self.settings.lock_dock_layout || self.desktop_preview.is_some() {
+            self.report_pin_import("The dock layout changed. Import again when ready.".into());
+            return;
+        }
+        let (mut added, mut present) = (0, 0);
+        for pin in std::mem::take(&mut found.pins) {
+            let key = key_of(&pin.path);
+            if self.settings.pinned.iter().any(|p| key_of(&p.path) == key) {
+                present += 1;
+                continue;
+            }
+            self.temporary_pins.retain(|p| key_of(&p.path) != key);
+            self.settings.pinned.push(pin);
+            added += 1;
+        }
+        if added > 0 {
+            self.inspect_pins();
+            self.queue_preference_save();
+            self.rebuild();
+        }
+        self.report_pin_import(platform::taskbar_pins::summary(added, present, &found));
+    }
+
+    /// The welcome window has no notice area, so it shows the status itself.
+    fn report_pin_import(&mut self, message: String) {
+        self.pin_import_status = Some(message.clone());
+        self.notify(message);
+    }
+
     fn trim_icon_cache(&mut self) {
         // Keep all dock items, and a bounded number of recently loaded other icons.
         let constrained = self.settings.low_resource_mode
@@ -1873,6 +1975,11 @@ impl DockApp {
             }
             match event {
                 Ok(Event::Windows(s)) => latest_snapshot = Some(s),
+                Ok(Event::Minimizing(window)) => {
+                    if self.newly_minimized.len() < 32 {
+                        self.newly_minimized.push(window);
+                    }
+                }
                 Ok(Event::Power(p)) => self.power = p,
                 Ok(Event::Audio(a)) => self.audio = a,
                 Ok(Event::Net(n)) => self.net = n,
@@ -2310,6 +2417,7 @@ impl DockApp {
             self.previews.dismiss();
             self.secondary_panel = None;
             self.popup_x = None;
+            self.panel_offset = Vec2::ZERO;
             self.popup_dock = None;
             self.last_hit.clear();
         }
@@ -3075,16 +3183,14 @@ impl DockApp {
         let base = if glass {
             crate::dock_features::glass_base(self.light)
         } else if self.light {
-            [244, 248, 253]
+            [242, 242, 242]
         } else {
-            [28, 34, 45]
+            [32, 32, 32]
         };
         let mut rgb = if self.settings.custom_tint {
             self.settings.tint
         } else if self.settings.dock_style == DockStyle::Retro {
             [106, 116, 127]
-        } else if glass && self.settings.adaptive_glass && !self.light {
-            [26, 31, 41]
         } else {
             base
         };
@@ -3100,16 +3206,14 @@ impl DockApp {
         } else {
             f32::from(opacity) * 2.55
         };
-        if glass && self.settings.dynamic_transparency && overlap {
-            // Real blur already softens the window behind it.
-            alpha = (alpha + if native { 8.0 } else { 30.0 }).min(255.0);
+        // Real blur already softens the window behind it, so the glass stays clear.
+        if glass && !native && self.settings.dynamic_transparency && overlap {
+            alpha = (alpha + 30.0).min(255.0);
         }
-        Color32::from_rgba_unmultiplied(
-            rgb[0],
-            rgb[1],
-            rgb[2],
-            alpha.round().clamp(0.0, 255.0) as u8,
-        )
+        // Scaling the colour blends like the design does; mixing in linear light
+        // (`from_rgba_unmultiplied`) comes out paler.
+        Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+            .gamma_multiply(alpha.round().clamp(0.0, 255.0) / 255.0)
     }
 
     // ----- painting -----
@@ -3120,14 +3224,16 @@ impl DockApp {
         let fill = self.glass_fill(
             self.settings.opacity,
             self.settings.effective_glass(),
-            self.dock_acrylic.active(),
+            // The launcher's own glass is behind the dock while it is open.
+            self.dock_acrylic.active()
+                || (self.quick_open && self.page == Page::Launcher && self.quick_acrylic.active()),
             self.glass_overlap,
         );
         let alpha = fill.a();
         let (border, fg) = if light {
             (Color32::from_black_alpha(34), Color32::from_gray(30))
         } else {
-            (Color32::from_white_alpha(54), Color32::from_gray(235))
+            (Color32::WHITE.gamma_multiply(0.25), Color32::WHITE)
         };
         let tooltip_was_visible = self.tooltip_rect.is_some();
         if !tooltip_was_visible {
@@ -3141,12 +3247,16 @@ impl DockApp {
             let strength = f32::from(self.settings.dock_shadow) / 100.0;
             // Match the small native region around the dock rather than a
             // full-monitor transparent input surface.
-            for i in (1..=3).rev() {
-                let e = i as f32 * 1.3;
-                p.rect_filled(
-                    lay.panel.expand(e).translate(vec2(0.0, 1.0)),
+            // Rings, not filled shapes: those also darkened the glass itself.
+            for i in 0..3 {
+                let e = (i as f32 + 0.5) * 1.3;
+                p.rect_stroke(
+                    lay.panel.expand(e),
                     Rounding::same(radius + e),
-                    Color32::from_black_alpha((22.0 * strength) as u8),
+                    Stroke::new(
+                        1.3_f32,
+                        Color32::from_black_alpha((22.0 * strength * (3 - i) as f32) as u8),
+                    ),
                 );
             }
         }
@@ -3418,7 +3528,7 @@ impl DockApp {
                     rect.center() + vec2(0.0, -rect.height() / 2.0 - 16.0),
                     vec2(118.0, 27.0),
                 );
-                p.rect_filled(tip, 7.0, Color32::from_rgb(37, 41, 50));
+                p.rect_filled(tip, 7.0, Color32::from_gray(40));
                 p.text(
                     tip.center(),
                     Align2::CENTER_CENTER,
@@ -3502,7 +3612,7 @@ impl DockApp {
                 let height = (rect.height() * 0.32).clamp(12.0, 17.0).min(rect.height());
                 let width = (height + label.len().saturating_sub(1) as f32 * 5.0).min(rect.width());
                 let group = Rect::from_min_size(rect.left_top(), vec2(width, height));
-                p.rect_filled(group, height / 2.0, Color32::from_rgb(38, 80, 138));
+                p.rect_filled(group, height / 2.0, Color32::from_gray(72));
                 p.text(
                     group.center(),
                     Align2::CENTER_CENTER,
@@ -3533,17 +3643,13 @@ impl DockApp {
                     DockEdge::Right => pos2(lay.panel.right() - 4.5, l.rect.center().y),
                 };
                 use crate::settings::IndicatorStyle::*;
-                let indicator = self.indicator_color(if light {
-                    Color32::from_rgb(32, 111, 208)
-                } else {
-                    Color32::from_rgb(119, 184, 255)
-                });
+                let indicator = self.indicator_color(controls::dock_mark(light));
                 if self.settings.indicator_style == None {
                     // Explicitly disabled.
                 } else if self.settings.indicator_style == Glow
                     || (classic && self.settings.indicator_style == Automatic)
                 {
-                    let glow = self.indicator_color(Color32::from_rgb(110, 205, 255));
+                    let glow = indicator;
                     p.circle_filled(c, 4.0, glow.gamma_multiply(alpha * 0.25));
                     p.circle_filled(
                         c,
@@ -3772,8 +3878,14 @@ impl DockApp {
         if start.clicked() {
             actions.push(Action::Start);
         }
+        if start.secondary_clicked() {
+            actions.push(Action::Launcher);
+        }
         if start.hovered() && !self.quick_open && self.settings.show_tooltips {
-            tooltip = Some((lay.start, "Start".into()));
+            tooltip = Some((
+                lay.start,
+                "Start\nRight-click for the DesktopUI launcher".into(),
+            ));
         }
         let settings = ui.interact(
             lay.settings_app,
@@ -3898,20 +4010,9 @@ impl DockApp {
                 }
             }
         }
-        // Divider follows the dock orientation.
-        let line = if vertical {
-            [
-                pos2(lay.panel.left() + 12., lay.status.top() - 5.),
-                pos2(lay.panel.right() - 12., lay.status.top() - 5.),
-            ]
-        } else {
-            [
-                pos2(lay.divider_x, lay.panel.top() + 14.),
-                pos2(lay.divider_x, lay.panel.bottom() - 14.),
-            ]
-        };
-        p.line_segment(line, Stroke::new(1.0_f32, border));
+        p.rect_filled(lay.status, 10.0, controls::glass_tile(light));
         let mut status = lay.status;
+        let mut status_tip: Option<(Rect, String)> = None;
         if self.settings.dedicated_tray {
             let tray = if vertical {
                 let r = Rect::from_min_size(status.min, vec2(status.width(), 28.0));
@@ -3941,7 +4042,10 @@ impl DockApp {
                 ],
                 Stroke::new(1.6_f32, fg),
             );
-            if hit.on_hover_text("Open system tray").clicked() {
+            if hit.hovered() {
+                status_tip = Some((tray, "Open system tray".into()));
+            }
+            if hit.clicked() {
                 if self.quick_open && self.page == Page::Tray {
                     actions.push(Action::Control(Control::DismissPanel));
                 } else {
@@ -3985,6 +4089,7 @@ impl DockApp {
             None
         };
         let sr = ui.interact(status, Id::new("status"), Sense::click());
+        let mut status_text = String::new();
         // A quiet grouped status capsule separates system controls from apps.
         let lit = controls::paced_fraction(
             &ctx,
@@ -3993,7 +4098,7 @@ impl DockApp {
             self.animation_enabled(),
             self.animation_interval(),
         );
-        p.rect_filled(status, 12.0, fg.gamma_multiply(0.05 + 0.08 * lit));
+        p.rect_filled(status, 10.0, fg.gamma_multiply(0.08 * lit));
         if sr.clicked() {
             if notification_rect
                 .as_ref()
@@ -4018,7 +4123,7 @@ impl DockApp {
             // controls have moved to TopBar.
             // Use the same outlined bell as the notification center.
             controls::notification_bell(&p, status.center(), fg, 0.9);
-            sr.on_hover_text("Notifications");
+            status_text = "Notifications".to_string();
         } else if vertical {
             let c = status.center();
             let y = status.top() + 14.0;
@@ -4066,11 +4171,12 @@ impl DockApp {
                     fg,
                 );
             }
-            sr.on_hover_text(if update_alert {
+            status_text = (if update_alert {
                 "DesktopUI update available · Click the blue arrow to install"
             } else {
                 "Open Control Center · Right-click for notifications"
-            });
+            })
+            .to_string();
         } else {
             let cy = status.center().y;
             draw_wifi(
@@ -4117,10 +4223,11 @@ impl DockApp {
                 fg,
             );
             if update_alert {
-                sr.on_hover_text("DesktopUI update available · Click the blue arrow to install");
+                status_text =
+                    "DesktopUI update available · Click the blue arrow to install".to_string();
             } else if !self.quick_open {
                 let (b, detail) = controls::battery_label(&self.power);
-                sr.on_hover_text(format!(
+                status_text = format!(
                     "{} · {}\n{}\n{}\nClick to open Control center · Right-click for notifications",
                     b,
                     detail,
@@ -4136,7 +4243,7 @@ impl DockApp {
                     } else {
                         "Audio unavailable"
                     }
-                ));
+                );
             }
             if self.settings.show_clock {
                 let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -4153,9 +4260,19 @@ impl DockApp {
                     Align2::RIGHT_CENTER,
                     format!("{:02}/{:02}/{}", now.wMonth, now.wDay, now.wYear),
                     FontId::proportional(10.0),
-                    fg.gamma_multiply(0.7),
+                    fg.gamma_multiply(0.88),
                 );
             }
+        }
+        if sr.hovered() && !status_text.is_empty() {
+            status_tip = Some((status, status_text));
+        }
+        // egui's own popups are clipped by the dock's native region.
+        if let Some((anchor, text)) =
+            status_tip.filter(|_| self.settings.show_tooltips && !self.quick_open)
+        {
+            self.tooltip_rect =
+                Some(self.paint_tooltip(&p, anchor, &text, fg, fill, border, lay.screen));
         }
         if let Some((r, label)) = notification_rect {
             p.rect_filled(
@@ -4271,7 +4388,7 @@ impl DockApp {
             p.rect_filled(
                 frame,
                 4.,
-                Color32::from_rgba_unmultiplied(92, 104, 122, (alpha * 220.) as u8),
+                Color32::from_rgba_unmultiplied(104, 104, 104, (alpha * 220.) as u8),
             );
             p.rect_stroke(frame, 4., Stroke::new(1.0_f32, fg.gamma_multiply(alpha)));
             p.line_segment(
@@ -4362,9 +4479,9 @@ impl DockApp {
         };
         let alpha = (f32::from(self.settings.tooltip_opacity) * 2.55 * fade).round() as u8;
         let bg = if self.dock_light() {
-            Color32::from_rgba_unmultiplied(250, 250, 252, alpha)
+            Color32::from_rgba_unmultiplied(250, 250, 250, alpha)
         } else {
-            Color32::from_rgba_unmultiplied(40, 40, 46, alpha)
+            Color32::from_rgba_unmultiplied(40, 40, 40, alpha)
         };
         let _ = fill;
         p.rect_filled(r, Rounding::same(8.0), bg);
@@ -4377,6 +4494,43 @@ impl DockApp {
         if self.page == Page::Launcher {
             return lay.screen;
         }
+        let dock = self
+            .popup_dock
+            .map(|r| r.translate(lay.screen.min.to_vec2()))
+            .unwrap_or(lay.panel);
+        crate::geometry::moved_popup(
+            lay.screen,
+            dock,
+            self.docked_quick_rect(lay),
+            self.panel_offset,
+        )
+    }
+
+    /// Move the open panel with the pointer.
+    fn drag_panel(&mut self, grab: &Response, rect: Rect, lay: &DockLayout) {
+        if grab.double_clicked() {
+            self.panel_offset = Vec2::ZERO;
+            self.panel_drag = None;
+        } else if grab.dragged() {
+            let Some(pt) = grab.interact_pointer_pos() else {
+                return;
+            };
+            let pointer = self.drag_pointer(pt, grab.ctx.pixels_per_point()) - lay.screen.min;
+            // Start from where the panel really is, not from an offset that was
+            // limited by the edge of the screen.
+            let held = *self
+                .panel_drag
+                .get_or_insert(rect.min - self.docked_quick_rect(lay).min - pointer);
+            self.panel_offset = held + pointer;
+        } else {
+            self.panel_drag = None;
+            return;
+        }
+        grab.ctx.request_repaint();
+    }
+
+    /// The panel's place beside the dock, before the user moves it.
+    fn docked_quick_rect(&self, lay: &DockLayout) -> Rect {
         let width = match self.page {
             Page::Launcher => controls::LAUNCHER_WIDTH,
             Page::Quick => controls::QUICK_WIDTH,
@@ -4625,9 +4779,12 @@ impl DockApp {
     }
 
     fn draw_launcher_window(&mut self, ctx: &Context, dt: f32) {
-        self.quick_acrylic.hide();
         self.dock_acrylic.hide();
         platform::clickaway::set_active(false);
+        let glass = self.window_glass_allowed() && self.native_switches.pending.is_none();
+        if !glass {
+            self.quick_acrylic.hide();
+        }
         // Keep the same monitor-sized native drawable used by the dock.
         // Do not send winit resize commands: they can race Win32 placement.
         if let Some(mon) = self.monitors.get(self.settings.monitor) {
@@ -4637,6 +4794,7 @@ impl DockApp {
             // Snipping Tool captures a stale frame instead of the launcher.
             let next = (r.left, r.top, r.right - r.left, r.bottom - r.top - 1);
             if self.last_place != next {
+                self.quick_acrylic.hide();
                 if !appearance::set_hit_regions(self.hwnd, &[]) {
                     ctx.request_repaint_after(Duration::from_millis(16));
                     self.hold_launcher_fade();
@@ -4705,10 +4863,29 @@ impl DockApp {
             1.0
         };
         let ease = 1.0 - (1.0 - progress).powi(3);
+        if glass && !self.last_hit.is_empty() {
+            let (x, y, w, h) = self.last_place;
+            self.quick_acrylic.set_tint(controls::QUICK_TINT);
+            self.quick_acrylic
+                .set_blur_sigma(Some(controls::QUICK_BLUR_SIGMA));
+            self.quick_acrylic.set_opacity(controls::QUICK_BLUR);
+            self.quick_acrylic.show(self.hwnd, x, y, w, h, 0, false);
+        }
+        // The launcher's text is always white, so its glass is always dark.
+        controls::set_surface_glass(
+            ctx,
+            self.quick_acrylic
+                .active()
+                .then(|| controls::glass_fill(&self.settings, false)),
+        );
         self.panel_input.catalogue_revision = self.catalogue_revision;
         ctx.data_mut(|d| d.insert_temp(Id::new("primary-launcher-presentation"), (bounds, ease)));
         CentralPanel::default()
-            .frame(Frame::none().fill(Color32::from_rgb(45, 53, 68)))
+            .frame(Frame::none().fill(if self.quick_acrylic.active() {
+                Color32::TRANSPARENT
+            } else {
+                Color32::from_rgb(45, 53, 68)
+            }))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 controls::launcher(
@@ -4771,6 +4948,8 @@ impl DockApp {
         child.set_clip_rect(ui.clip_rect().intersect(rect));
         // No positional slide animation; it shifts clickable targets.
         child.set_opacity(self.quick.v.clamp(0.0, 1.0));
+        let grab = controls::panel_grab(&mut child, rect, self.page == Page::Quick);
+        self.drag_panel(&grab, rect, lay);
         let mut commands = Vec::new();
         let notice = self.notice.as_ref().map(|(s, _)| s.as_str());
         let state = controls::State {
@@ -4785,6 +4964,12 @@ impl DockApp {
             light: self.light,
         };
         self.panel_input.catalogue_revision = self.catalogue_revision;
+        controls::set_surface_glass(
+            child.ctx(),
+            self.quick_acrylic
+                .active()
+                .then(|| controls::glass_fill(&self.settings, self.light)),
+        );
         match self.page {
             Page::Preferences => controls::preferences(
                 &mut child,
@@ -4883,7 +5068,6 @@ impl DockApp {
                     &self.icons,
                     &self.badge_history,
                     self.settings.do_not_disturb,
-                    self.quick_acrylic.active(),
                     self.animation_enabled(),
                     (self.settings.update_notifications && !self.safe_mode).then_some(&self.update),
                     &mut commands,
@@ -5083,10 +5267,11 @@ impl DockApp {
             } else {
                 self.last_panel.right() - controls::WIDTH
             });
-            // Freeze the maximum-size dock anchor while settings are open.
-            // Bottom-mounted docks can grow upward without moving the flyout.
+            // Freeze the anchor while a panel is open. Only the settings page can
+            // resize the dock meanwhile, so only that leaves room for it to grow.
             let mut anchor = self.last_panel;
             match self.settings.dock_edge {
+                _ if page != Page::Preferences => {}
                 DockEdge::Bottom => anchor.min.y = (anchor.bottom() - 116.).min(anchor.top()),
                 DockEdge::Top => anchor.max.y = (anchor.top() + 116.).max(anchor.bottom()),
                 DockEdge::Left => anchor.max.x = (anchor.left() + 116.).max(anchor.right()),
@@ -5153,18 +5338,36 @@ impl DockApp {
         }
     }
 
+    fn window_glass_allowed(&self) -> bool {
+        self.settings.control_center_blur
+            && !self.settings.low_resource_mode
+            && !self.gaming_active
+            && !self.safe_mode
+    }
+
+    /// Fill for a normal window, once its blur is really showing.
+    fn window_fill(&self, glass: &appearance::WindowGlass) -> Option<Color32> {
+        glass
+            .active()
+            .then(|| controls::glass_fill(&self.settings, self.light))
+    }
+
     fn draw_welcome(&mut self, ctx: &Context) {
         if !self.welcome_open || self.safe_mode {
+            self.welcome_glass.hide();
             return;
         }
         let mut close = false;
         let mut open_settings = false;
+        let mut import_pins = false;
         let mut show_next_time = self.settings.show_welcome;
+        let fill = self.window_fill(&self.welcome_glass);
         ctx.show_viewport_immediate(
             ViewportId::from_hash_of("desktopui-welcome"),
             ViewportBuilder::default()
                 .with_title("Welcome to DesktopUI")
-                .with_inner_size([560.0, 425.0])
+                .with_inner_size([560.0, 560.0])
+                .with_transparent(true)
                 .with_min_inner_size([480.0, 370.0])
                 .with_resizable(true)
                 .with_taskbar(true),
@@ -5175,22 +5378,37 @@ impl DockApp {
                     close = true;
                     return;
                 }
-                let (done, settings) = controls::welcome_window(
+                controls::set_surface_glass(child, fill);
+                let action = controls::welcome_window(
                     child,
                     &self.settings,
                     self.light,
                     &mut show_next_time,
+                    self.pin_import_rx.is_some(),
+                    self.pin_import_status.as_deref(),
                 );
-                close |= done || settings;
-                open_settings |= settings;
+                close |= action.done || action.open_settings;
+                open_settings |= action.open_settings;
+                import_pins |= action.import_pins;
             },
         );
+        let allowed =
+            self.window_glass_allowed() && !self.settings.high_contrast_settings && !close;
+        if self
+            .welcome_glass
+            .follow("Welcome to DesktopUI", allowed, self.light)
+        {
+            ctx.request_repaint();
+        }
         if self.settings.show_welcome != show_next_time {
             self.settings.show_welcome = show_next_time;
             self.save_at = Some(Instant::now());
         }
         if close {
             self.welcome_open = false;
+        }
+        if import_pins {
+            self.control(Control::ImportTaskbarPins, ctx);
         }
         if open_settings {
             self.open_panel(true);
@@ -5199,15 +5417,18 @@ impl DockApp {
 
     fn draw_whats_new(&mut self, ctx: &Context) {
         if !self.whats_new_open || self.safe_mode {
+            self.whats_new_glass.hide();
             return;
         }
         let mut close = false;
         let mut fallback_page = false;
+        let fill = self.window_fill(&self.whats_new_glass);
         ctx.show_viewport_immediate(
             ViewportId::from_hash_of("desktopui-whats-new"),
             ViewportBuilder::default()
                 .with_title("What's new in DesktopUI")
                 .with_inner_size([660.0, 580.0])
+                .with_transparent(true)
                 .with_min_inner_size([440.0, 340.0])
                 .with_resizable(true)
                 .with_taskbar(true),
@@ -5221,9 +5442,18 @@ impl DockApp {
                     close = true;
                     return;
                 }
+                controls::set_surface_glass(child, fill);
                 close |= controls::whats_new_window(child, &self.settings, self.light);
             },
         );
+        let allowed =
+            self.window_glass_allowed() && !self.settings.high_contrast_settings && !close;
+        if self
+            .whats_new_glass
+            .follow("What's new in DesktopUI", allowed, self.light)
+        {
+            ctx.request_repaint();
+        }
         if close {
             self.whats_new_open = false;
             if crate::startup_health::whats_new_pending() {
@@ -5245,6 +5475,7 @@ impl DockApp {
         if !self.settings_open {
             self.settings_visible = false;
             self.settings_display_cache.clear();
+            self.settings_glass.hide();
             return;
         }
         let id = ViewportId::from_hash_of("desktopui-settings-window");
@@ -5255,6 +5486,8 @@ impl DockApp {
         let mut commands = Vec::new();
         let mut closed = false;
         let focus = std::mem::take(&mut self.settings_focus);
+        let mut settings_minimized = false;
+        let fill = self.window_fill(&self.settings_glass);
         ctx.show_viewport_immediate(
             id,
             ViewportBuilder::default()
@@ -5262,7 +5495,7 @@ impl DockApp {
                 .with_inner_size([920.0, 650.0])
                 .with_min_inner_size([480.0, 370.0])
                 .with_decorations(false)
-                .with_transparent(false)
+                .with_transparent(true)
                 .with_resizable(true)
                 .with_taskbar(true),
             |child, class| {
@@ -5278,8 +5511,9 @@ impl DockApp {
                     child.send_viewport_cmd(ViewportCommand::Minimized(false));
                     child.send_viewport_cmd(ViewportCommand::Focus);
                 }
-                self.settings_visible =
-                    focus || !child.input(|i| i.viewport().minimized == Some(true));
+                let visible = focus || !child.input(|i| i.viewport().minimized == Some(true));
+                settings_minimized = self.settings_visible && !visible;
+                self.settings_visible = visible;
                 if !self.settings_visible {
                     return;
                 }
@@ -5329,6 +5563,7 @@ impl DockApp {
                         repair_pending: self.pin_repair_rx.is_some(),
                     },
                 );
+                controls::set_surface_glass(child, fill);
                 controls::settings_window(
                     child,
                     &self.settings,
@@ -5342,6 +5577,16 @@ impl DockApp {
                 );
             },
         );
+        let allowed = self.window_glass_allowed()
+            && !self.settings.high_contrast_settings
+            && !closed
+            && self.settings_visible;
+        if self
+            .settings_glass
+            .follow("DesktopUI Settings", allowed, self.light)
+        {
+            ctx.request_repaint();
+        }
         if closed {
             self.settings_open = false;
             self.settings_visible = false;
@@ -5732,6 +5977,7 @@ impl DockApp {
                     self.integration_pause = Some(previous);
                 }
             }
+            Control::ImportTaskbarPins => self.import_taskbar_pins(ctx),
             Control::RepairPinnedShortcuts => {
                 if self.safe_mode || self.pin_repair_rx.is_some() { return; }
                 let pins = self.settings.pinned.clone();
@@ -6173,7 +6419,7 @@ impl DockApp {
                 if updated.monitor != self.settings.monitor || updated.dock_edge != self.settings.dock_edge {
                     self.close_panel();
                     self.previews.dismiss();
-                    self.popup_x = None;
+                    self.popup_x = None; self.panel_offset = Vec2::ZERO;
                     self.popup_dock = None;
                 }
                 let integration_changed =
@@ -6300,33 +6546,93 @@ impl DockApp {
         }
     }
 
-    fn begin_minimize_motion(&mut self, window: &AppWindow, target: Rect, scale: f32) {
-        if !self.settings.minimize_feedback
-            || !self.animation_enabled()
-            || !self.settings.animation_profile.expressive()
-            || !target.is_positive()
-            || self.last_place.2 <= 0
-            || window.minimized
-            || !shell::window_matches(window)
-        {
-            return;
+    /// Whether windows may glide into and out of their dock icons.
+    fn window_motion_allowed(&self) -> bool {
+        self.settings.minimize_feedback
+            && self.animation_enabled()
+            && self.settings.animation_profile.expressive()
+            && self.last_place.2 > 0
+    }
+
+    /// Glide a window's picture into its icon, or out of it when `opening`.
+    /// Returns false when there is nothing to show.
+    fn begin_window_motion(
+        &mut self,
+        window: isize,
+        icon: Rect,
+        scale: f32,
+        opening: bool,
+    ) -> bool {
+        if !self.window_motion_allowed() || !icon.is_positive() {
+            return false;
         }
-        let destination = windows::Win32::Foundation::RECT {
-            left: self.last_place.0 + (target.left() * scale).round() as i32,
-            top: self.last_place.1 + (target.top() * scale).round() as i32,
-            right: self.last_place.0 + (target.right() * scale).round() as i32,
-            bottom: self.last_place.1 + (target.bottom() * scale).round() as i32,
+        let icon = windows::Win32::Foundation::RECT {
+            left: self.last_place.0 + (icon.left() * scale).round() as i32,
+            top: self.last_place.1 + (icon.top() * scale).round() as i32,
+            right: self.last_place.0 + (icon.right() * scale).round() as i32,
+            bottom: self.last_place.1 + (icon.bottom() * scale).round() as i32,
         };
-        if let Some((source, _)) =
-            appearance::window_bounds(HWND(window.hwnd as *mut c_void), self.hwnd)
+        let seen = appearance::window_bounds(HWND(window as *mut c_void), self.hwnd)
+            .map(|(r, _)| r)
+            .or_else(|| self.last_front.filter(|f| f.0 == window).map(|f| f.1));
+        let seconds = if opening { 0.34 } else { 0.42 }
+            / (self.settings.animation_speed * self.settings.animation_profile.speed()).max(0.5);
+        self.window_motion
+            .begin(window, seen, icon, opening, seconds)
+    }
+
+    /// Minimize a window into its icon, with Windows' own effect as fallback.
+    fn minimize_into(&mut self, window: &AppWindow, icon: Rect, scale: f32) -> bool {
+        let glides = !window.minimized
+            && shell::window_matches(window)
+            && self.begin_window_motion(window.hwnd, icon, scale, false);
+        if glides {
+            shell::minimize_window_plainly(window);
+        } else {
+            shell::minimize_window(window);
+        }
+        glides
+    }
+
+    /// Bring a window forward; a minimized one first glides out of its icon.
+    fn activate_from(&mut self, window: &AppWindow, icon: Rect, scale: f32) {
+        self.finish_restore();
+        if window.minimized
+            && shell::window_matches(window)
+            && self.begin_window_motion(window.hwnd, icon, scale, true)
         {
-            self.window_motion.begin(
-                source,
-                destination,
-                self.light,
-                0.34 / (self.settings.animation_speed * self.settings.animation_profile.speed())
-                    .max(0.5),
-            );
+            self.restoring = Some(window.clone());
+        } else {
+            shell::activate_window(window);
+        }
+    }
+
+    /// Show the real window that a finished (or cancelled) glide stands for.
+    fn finish_restore(&mut self) {
+        if let Some(window) = self.restoring.take() {
+            shell::activate_window_plainly(&window);
+        }
+    }
+
+    /// Glide windows that were minimized by something other than the dock.
+    fn follow_minimized(&mut self, lay: &DockLayout, scale: f32) {
+        for window in std::mem::take(&mut self.newly_minimized) {
+            if self.window_motion.flying(window) {
+                continue;
+            }
+            let icon = self
+                .items
+                .iter()
+                .zip(&lay.items)
+                .find(|(it, _)| it.windows.iter().any(|w| w.hwnd == window))
+                .map(|(_, slot)| slot.rect)
+                .or_else(|| {
+                    (appearance::owned_viewport("DesktopUI Settings")?.0 as isize == window)
+                        .then_some(lay.settings_app)
+                });
+            if let Some(icon) = icon {
+                self.begin_window_motion(window, icon, scale, false);
+            }
         }
     }
 
@@ -6354,19 +6660,13 @@ impl DockApp {
                 if let Some(it) = self.items.get(i) {
                     let windows = it.windows.clone();
                     let key = it.key.clone();
-                    if let Some(w) = windows
-                        .iter()
-                        .find(|w| w.hwnd == self.snapshot.foreground)
-                        .or_else(|| windows.first())
-                    {
-                        if let Some(target) = lay.items.get(i) {
-                            self.begin_minimize_motion(w, target.rect, ctx.pixels_per_point());
-                        }
-                    }
+                    let icon = lay.items.get(i).map_or(Rect::NOTHING, |slot| slot.rect);
+                    let mut glides = false;
                     for w in &windows {
-                        shell::minimize_window(w);
+                        glides |= self.minimize_into(w, icon, ctx.pixels_per_point());
                     }
-                    if self.settings.minimize_feedback
+                    if !glides
+                        && self.settings.minimize_feedback
                         && self.animation_enabled()
                         && self.settings.animation_profile.expressive()
                     {
@@ -6410,8 +6710,9 @@ impl DockApp {
                         return;
                     }
                     ItemKind::Minimized => {
-                        if let Some(w) = it.windows.first() {
-                            shell::activate_window(w);
+                        if let Some(w) = it.windows.first().cloned() {
+                            let icon = lay.items.get(i).map_or(Rect::NOTHING, |slot| slot.rect);
+                            self.activate_from(&w, icon, ctx.pixels_per_point());
                         }
                         return;
                     }
@@ -6448,26 +6749,20 @@ impl DockApp {
                     }
                     1 => {
                         self.previews.dismiss();
-                        let w = &it.windows[0];
-                        if w.hwnd == self.snapshot.foreground && !w.minimized {
-                            let window = w.clone();
-                            let key = it.key.clone();
-                            if let Some(target) = lay.items.get(i) {
-                                self.begin_minimize_motion(
-                                    &window,
-                                    target.rect,
-                                    ctx.pixels_per_point(),
-                                );
-                            }
-                            shell::minimize_window(&window);
-                            if self.settings.minimize_feedback
+                        let window = it.windows[0].clone();
+                        let key = it.key.clone();
+                        let icon = lay.items.get(i).map_or(Rect::NOTHING, |slot| slot.rect);
+                        if window.hwnd == self.snapshot.foreground && !window.minimized {
+                            let glides = self.minimize_into(&window, icon, ctx.pixels_per_point());
+                            if !glides
+                                && self.settings.minimize_feedback
                                 && self.animation_enabled()
                                 && self.settings.animation_profile.expressive()
                             {
                                 self.minimizing.insert(key, Instant::now());
                             }
                         } else {
-                            shell::activate_window(w)
+                            self.activate_from(&window, icon, ctx.pixels_per_point())
                         }
                     }
                     _ if self.settings.application_overview => {
@@ -6556,7 +6851,14 @@ impl DockApp {
                     self.open_page(Page::Notifications);
                 }
             }
-            Action::Start => self.toggle_launcher(),
+            Action::Start => {
+                self.close_panel();
+                // A Windows-key tap that the Replacement mode hook lets through.
+                if !shell::shortcut(&[0x5b]) {
+                    self.notify("Could not open the Windows Start menu.".into());
+                }
+            }
+            Action::Launcher => self.toggle_launcher(),
             Action::SettingsApp => {
                 self.open_panel(true);
             }
@@ -6594,6 +6896,7 @@ impl DockApp {
                 if start || self.dock_drag.is_none() {
                     let logical = self.drag_pointer(pt, ppp);
                     self.close_panel();
+                    self.panel_offset = Vec2::ZERO;
                     self.dock_drag = Some((logical - lay.panel.center()) * ppp);
                     self.hover = Spring::at(0.);
                     self.release_work_area();
@@ -7147,7 +7450,9 @@ impl DockApp {
             && (self.dragging.is_some() || self.dock_drag.is_some());
         let popup = (self.page != Page::Launcher && (self.quick_open || self.quick.v > 0.01))
             .then(|| self.quick_rect(lay));
-        let full = dragging; // Only an active drag needs a monitor-wide dock surface.
+        // An open panel can be dragged anywhere on the monitor. Resizing the surface
+        // when that starts would make the panel blink, so it is wide from the start.
+        let full = dragging || popup.is_some();
         let mut origin = viewport.min;
         let mut w = (viewport.width() * ppp).round().max(1.) as i32;
         let mut h = (viewport.height() * ppp).round().max(1.) as i32;
@@ -7196,6 +7501,14 @@ impl DockApp {
                 target = target.union(tip.expand(2.));
             }
             target = target.intersect(lay.screen);
+            if popup.is_some() {
+                // Windows treats a window of exactly the monitor's size as full screen.
+                if self.settings.dock_edge == DockEdge::Right {
+                    target.min.x += 1.0 / ppp;
+                } else {
+                    target.max.x -= 1.0 / ppp;
+                }
+            }
             let l = ((target.left() - lay.screen.left()) * ppp).floor() as i32;
             let t = ((target.top() - lay.screen.top()) * ppp).floor() as i32;
             let r = ((target.right() - lay.screen.left()) * ppp).ceil() as i32;
@@ -7289,7 +7602,7 @@ impl DockApp {
             }
             if let Some(q) = popup {
                 if q.is_positive() {
-                    if matches!(self.page, Page::Quick | Page::Notifications) {
+                    if self.page != Page::Launcher {
                         hit.push(crate::geometry::dock_hit_region(
                             q,
                             if self.page == Page::Quick {
@@ -7327,11 +7640,14 @@ impl DockApp {
             self.quick_waiting = false;
             ctx.request_repaint();
         }
+        self.quick_acrylic
+            .set_blur_sigma(Some(controls::QUICK_BLUR_SIGMA));
         let was_active = self.quick_acrylic.active();
-        self.quick_acrylic.set_opacity(self.quick.v);
+        self.quick_acrylic
+            .set_opacity(self.quick.v * controls::QUICK_BLUR);
         if region_ready
             && (self.quick_open || self.quick_acrylic.can_fade())
-            && matches!(self.page, Page::Quick | Page::Notifications)
+            && self.page != Page::Launcher
             && !dragging
             && !self.safe_mode
             && !self.settings.low_resource_mode
@@ -7343,9 +7659,7 @@ impl DockApp {
                 // Convert the exact popup rectangle from logical viewport coordinates
                 // into the currently installed native surface. No full-screen blur.
                 let (l, t, r, b) = crate::geometry::pixel_rect(q, origin, ppp, w, h);
-                let radius = if self.page == Page::Launcher {
-                    0.0
-                } else if self.page == Page::Quick {
+                let radius = if self.page == Page::Quick {
                     controls::QUICK_RADIUS
                 } else {
                     controls::PANEL_RADIUS
@@ -7357,6 +7671,7 @@ impl DockApp {
                     && ((r - l) as f32 - q.width() * ppp).abs() < 3.
                     && ((b - t) as f32 - q.height() * ppp).abs() < 3.
                 {
+                    self.quick_acrylic.set_tint(controls::QUICK_TINT);
                     self.quick_acrylic.show(
                         self.hwnd,
                         self.last_place.0 + l,
@@ -7398,8 +7713,10 @@ impl DockApp {
             let radius =
                 crate::geometry::dock_corner_radius(lay.panel, self.settings.effective_roundness());
             if r > l && b > t && self.last_place.2 > 0 {
+                self.dock_acrylic.set_tint(controls::QUICK_TINT);
+                self.dock_acrylic.set_opacity(controls::QUICK_BLUR);
                 self.dock_acrylic
-                    .set_tint(crate::dock_features::native_glass_tint(self.light));
+                    .set_blur_sigma(Some(controls::QUICK_BLUR_SIGMA));
                 self.dock_acrylic.show_clipped(
                     self.quick_acrylic.stack_under(self.hwnd),
                     (left + l, top + t, r - l, b - t),
@@ -7545,6 +7862,7 @@ impl eframe::App for DockApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.finish_restore();
         self.quick_acrylic.hide();
         self.dock_acrylic.hide();
         self.window_motion.hide();
@@ -7568,6 +7886,13 @@ impl eframe::App for DockApp {
             return;
         }
         let now = Instant::now();
+        if self
+            .restoring
+            .as_ref()
+            .is_some_and(|w| self.window_motion.arrived(w.hwnd))
+        {
+            self.finish_restore();
+        }
         controls::preload_launcher_wallpaper(ctx);
         if let Some((announce, result)) = self.writer.take_result() {
             match result {
@@ -7584,6 +7909,7 @@ impl eframe::App for DockApp {
                 Err(error) => self.notify(format!("Failed · Settings not saved: {error}")),
             }
         }
+        self.finish_pin_import();
         if let Some(result) = self.pin_repair_rx.as_ref().map(|rx| rx.try_recv()) {
             match result {
                 Ok(repairs) => {
@@ -7764,6 +8090,9 @@ impl eframe::App for DockApp {
         {
             self.foreground_at = now;
             self.foreground_cache = appearance::foreground_bounds(self.hwnd);
+            if let Some((place, _)) = self.foreground_cache {
+                self.last_front = Some((appearance::foreground_handle(), place));
+            }
         } else if !need_foreground {
             self.foreground_cache = None;
         }
@@ -8678,6 +9007,7 @@ impl eframe::App for DockApp {
                     self.draw(ui, &lay, &mut actions);
                 }
             });
+        self.follow_minimized(&lay, ctx.pixels_per_point());
         for a in actions {
             self.handle(a, ctx, &lay);
         }

@@ -867,7 +867,7 @@ fn render_document(
     ui.add_space(2.);
     let response = ui.add(
         TextEdit::singleline(&mut state.query)
-            .hint_text("Search release notes")
+            .hint_text(RichText::new("Search release notes").color(p.muted))
             .char_limit(200)
             .desired_width(ui.available_width()),
     );
